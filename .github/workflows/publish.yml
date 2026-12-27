@@ -1,0 +1,117 @@
+name: publish
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: >-
+      github.repository == 'WUZICANGJIE/dsh-mcp-policy' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'push' && github.event.created && !github.event.deleted))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+
+  verify:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - name: Verify release identity and contents
+        id: pack
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            [[ $GITHUB_REF == "refs/tags/v$version" ]]
+            [[ $(git rev-parse "refs/tags/v$version^{commit}") == "$GITHUB_SHA" ]]
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          fi
+          node build.mjs --check
+          mkdir bundle
+          npm pack --ignore-scripts --pack-destination bundle
+          python3 - <<'PY'
+          import json, pathlib, tarfile
+          read = lambda p: json.loads(pathlib.Path(p).read_text())
+          pkg, lock = read('package.json'), read('package-lock.json')
+          assert pkg['name'] == 'dsh-mcp-policy'
+          assert pkg['license'] == 'SEE LICENSE IN LICENSE'
+          assert pkg['repository']['url'] == 'git+https://github.com/WUZICANGJIE/dsh-mcp-policy.git'
+          for key in ('name', 'version', 'license'):
+              assert pkg[key] == lock['packages'][''][key]
+          assert pkg['version'] == lock['version']
+          files = set('LICENSE README.md package.json cordis.patch.yml icon.svg locale/en.json locale/zh.json'.split())
+          files.update(f'dist/{i}.js' for i in 'client contract host policy service store'.split())
+          with tarfile.open(f"bundle/dsh-mcp-policy-{pkg['version']}.tgz") as archive:
+              for member in archive:
+                  assert member.isfile() and member.name.startswith('package/')
+                  name = member.name[8:]
+                  files.remove(name)
+                  assert archive.extractfile(member).read() == pathlib.Path(name).read_bytes()
+          assert not files
+          PY
+          cd bundle
+          sha256sum -- *.tgz > SHA256SUMS
+          echo "digest=$(cut -d' ' -f1 SHA256SUMS)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: npm-tarball
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v0.1.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: npm-tarball
+          path: bundle
+      - name: Publish the verified tarball via npm Trusted Publishing
+        env:
+          EXPECTED: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cd bundle
+          [[ $EXPECTED =~ ^[0-9a-f]{64}$ ]]
+          file="dsh-mcp-policy-${GITHUB_REF_NAME#v}.tgz"
+          [[ $(sha256sum -- "$file") == "$EXPECTED  $file" ]]
+          npm publish "./$file" --access public --tag latest --provenance --ignore-scripts --registry=https://registry.npmjs.org/

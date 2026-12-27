@@ -1,0 +1,72 @@
+{
+  "name": "dsh-mcp-policy",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Choose which MCP instructions and tool descriptions reach DeepSeek Harness.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WUZICANGJIE/dsh-mcp-policy.git"
+  },
+  "homepage": "https://github.com/WUZICANGJIE/dsh-mcp-policy#readme",
+  "bugs": "https://github.com/WUZICANGJIE/dsh-mcp-policy/issues",
+  "exports": {
+    ".": "./dist/host.js",
+    "./client": "./dist/client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "mcp"
+  ],
+  "license": "SEE LICENSE IN LICENSE",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:check": "node build.mjs --check",
+    "test": "npm run build:check && node --test tests/*.test.js",
+    "prepack": "npm run build:check"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-agent-loop-testkit": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-mcp-client": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-scope": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tool-registry-native": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tool-testkit": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-projection": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-registry": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-api-gateway": "0.4.0-rc.1"
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

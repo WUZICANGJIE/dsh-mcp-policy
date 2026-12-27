@@ -1,0 +1,6 @@
+node_modules/
+artifacts/
+*.tgz
+.npmrc
+.env*
+mcp-policy.json
