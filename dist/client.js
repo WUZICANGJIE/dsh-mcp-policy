@@ -347,7 +347,7 @@ function createPlugin(React, css, labels, P) {
         h(P.Button, {className: 'mp-refresh', variant: 'ghost', disabled: busy || dirty, title: dirty ? L.beforeRefresh : undefined,
           icon: h(P.IconRefreshOutlineRegular), onClick: () => sync(false)}, L.refresh)),
       visible.length ? h('div', {className: 'mp-list', ref: list}, visible.map(renderServer)) :
-        !error && h('div', {role: 'status'}, busy ? L.loading : rows.length ? L.none : L.empty),
+        !error && h('div', {role: 'status'}, rows.length ? L.none : busy ? L.loading : L.empty),
       data?.conflict && h('div', {role: 'alert'}, L.inactive, ' ', L.conflict),
       !dirty && error && !(data?.conflict && error === 'conflict') &&
         h('div', {role: 'alert'}, stale ? L.reload : L[error]),
@@ -355,7 +355,7 @@ function createPlugin(React, css, labels, P) {
         invalid ? h('div', {className: 'mp-error', role: 'alert'}, L[invalid.message],
           h(P.Button, {variant: 'ghost', onClick: review}, L.review)) :
           dirty && error ? h('div', {role: 'alert'}, L[error]) :
-          h('div', {role: 'status'}, busy ? (dirty ? L.saving : L.loading) : saved ? L.saved : dirty && L.dirty),
+          h('div', {role: 'status'}, dirty ? (busy ? L.saving : L.dirty) : saved && L.saved),
         h(P.Button, {className: 'mp-action', variant: 'outline', disabled: busy || !canSave,
           onClick: () => sync(true)}, L.save),
         h(P.Button, {className: 'mp-action', variant: 'outline', title: L.discard,

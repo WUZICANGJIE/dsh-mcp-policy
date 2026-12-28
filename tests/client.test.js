@@ -186,6 +186,36 @@ const catalog = {
   ],
 };
 
+test('initial read shows loading; refresh keeps the list and footer steady', async () => {
+  const initial = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
+  let reads = 0;
+  const ui = await page({read: () => ++reads === 1 ? initial.promise : refresh.promise});
+  assert.match(ui.text(), /Loading…/);
+  ui.switchTo('zh-CN');
+  assert.match(ui.text(), /正在加载…/);
+  initial.resolve(ok(catalog));
+  await ui.flush();
+  await ui.click('files');
+  const before = ui.text();
+  await ui.click('刷新');
+  assert.ok(ui.find('Button', '刷新').disabled);
+  ui.find('Button', '刷新').onClick();
+  assert.equal(reads, 2);
+  assert.equal(ui.text(), before);
+  ui.switchTo('en');
+  assert.ok(ui.find('Button', 'files')['aria-expanded']);
+  assert.doesNotMatch(ui.text(), /Loading…/);
+  search(ui, 'no-such-server');
+  assert.match(ui.text(), /No matches/);
+  assert.doesNotMatch(ui.text(), /Loading…/);
+  refresh.resolve(ok(empty));
+  await ui.flush();
+  assert.match(ui.text(), /No MCP servers/);
+  assert.ok(!ui.find('Button', 'Refresh').disabled);
+  ui.close();
+});
+
 test('merges offline rules into collapsed rows and renders original text literally', async () => {
   const ui = await page({read: () => ok(catalog)});
   assert.match(ui.text(), /offline Offline/);
@@ -401,14 +431,20 @@ test('shared policy size limit is checked before crossing the gateway', async ()
 
 test('a failed refresh does not present an old success as the current outcome', async () => {
   let reads = 0;
+  const saving = Promise.withResolvers();
   const ui = await openInstructions({
     read: () => ++reads === 1 ? ok(catalog) : {ok: false},
-    save: ({rules}) => ok({...catalog, rules}),
+    save: async ({rules}) => { await saving.promise; return ok({...catalog, rules}); },
   });
   await ui.click('Off', 'Pill');
   await ui.click('Save');
+  assert.match(ui.text(), /Saving…/);
+  assert.ok(ui.find('Button', 'Refresh').disabled);
+  saving.resolve();
+  await ui.flush();
   assert.match(ui.text(), /Saved/);
   await ui.click('Refresh');
+  assert.ok(ui.find('Button', 'files')['aria-expanded']);
   assert.match(ui.text(), /Could not load/);
   assert.doesNotMatch(ui.text(), /Saved/);
 });
