@@ -124,6 +124,17 @@ async function page(remote) {
     close() { cleanup.forEach(fn => fn?.()); }};
 }
 
+test('Refresh keeps balanced hover padding without moving the trailing label edge', async () => {
+  const ui = await page({read: () => ok(empty)});
+  const button = ui.find('Button', 'Refresh');
+  assert.equal(button.className, 'mp-refresh');
+  const rule = source('panel.css').match(/\.mp-refresh\s*\{([^}]+)\}/)?.[1] ?? '';
+  const inset = rule.match(/padding-inline:\s*(\d+)px;/)?.[1];
+  assert.ok(Number(inset) >= 8, 'keep at least the original leading inset on both sides');
+  assert.ok(rule.includes(`margin-inline-end: -${inset}px;`));
+  ui.close();
+});
+
 test('empty page reads once, follows DSH language and cancels pending refresh on unmount', async () => {
   const reads = [];
   const ui = await page({read(signal) {

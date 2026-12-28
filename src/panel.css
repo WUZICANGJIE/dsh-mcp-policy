@@ -18,7 +18,8 @@
 }
 .dsh-mcp-policy .mp-refresh {
   height: 34px;
-  padding-inline: 8px 0;
+  padding-inline: 8px;
+  margin-inline-end: -8px;
   border-radius: var(--dsw-radius-lg, 16px);
   font-size: inherit;
 }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-policy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Choose which MCP instructions and tool descriptions reach DeepSeek Harness.",
   "repository": {
