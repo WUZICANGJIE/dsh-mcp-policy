@@ -6,15 +6,15 @@ Choose which MCP server instructions and tool descriptions the model sees in [De
 
 ![MCP Policy with example servers](images/overview.png)
 
-## Install
+## Install (DSH Web 0.4)
 
-For DSH Web 0.4.0-rc.1 with the native tool registry. As the DSH owner, run:
+Use Native tool mode. As the DSH owner, run:
 
 ```sh
 dsh plugin --profile web add dsh-mcp-policy --ignore-scripts
 ```
 
-Restart DSH, refresh the page and open **Plugins → MCP Policy**.
+Reload DSH Web and open **Plugins → MCP Policy**.
 
 ## Use
 

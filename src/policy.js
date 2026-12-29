@@ -50,24 +50,39 @@ function rewriteCatalog(text, server, descriptions) {
 // A public ID can encode several (server, tool) pairs, even with
 // overlapping separators (e.g. a___b). Never use a saved rule as evidence
 // of ownership. Consult Cordis only for ambiguous IDs and read names only.
-function namespace(ctx, retiring, id) {
-  const split = id.indexOf('__', 6);
-  if (split < 0) return;
-  if (id.indexOf('__', split + 1) < 0) return id.slice(5, split);
-  for (const server of retiring.values()) {
-    if (id.startsWith(`mcp__${server}__`)) return;
-  }
-  let found;
+function serverNames(ctx) {
+  const names = new Set();
   for (const runtime of ctx.registry.values()) {
     if (runtime.name !== 'mcp-client') continue;
     for (const fiber of runtime.fibers) {
       const server = fiber.effectiveConfig?.serverName;
-      if (!server || !id.startsWith(`mcp__${server}__`)) continue;
-      if (found && found !== server) return;
-      found = server;
+      if (server) names.add(server);
     }
   }
-  return found;
+  return names;
+}
+
+// Each synchronous batch sees the same owners. Never reuse them across calls.
+function namespaceResolver(ctx, retiring) {
+  let active, leaving;
+  return id => {
+    const split = id.indexOf('__', 6);
+    if (split < 0) return;
+    if (id.indexOf('__', split + 1) < 0) return id.slice(5, split);
+    if (!active) {
+      active = serverNames(ctx);
+      leaving = retiring.size ? new Set(retiring.values()) : undefined;
+    }
+    let found;
+    for (let pos = split; pos >= 0; pos = id.indexOf('__', pos + 1)) {
+      const server = id.slice(5, pos);
+      if (leaving?.has(server)) return;
+      if (!active.has(server)) continue;
+      if (found) return;
+      found = server;
+    }
+    return found;
+  };
 }
 
 function originals(sections, tools, descriptions) {
@@ -90,18 +105,19 @@ function originals(sections, tools, descriptions) {
   }
 
   for (const { tool, server } of tools) {
-    if (!servers.has(server)) continue;
+    const row = servers.get(server);
+    if (!row) continue;
     // Only recover a configured raw name from the same namespace.
     const rule = descriptions.get(tool.name);
     const name = rule?.server === server ? rule.name : tool.name.slice(`mcp__${server}__`.length);
-    servers.get(server).tools.push({ name, description: tool.description });
+    row.tools.push({ name, description: tool.description });
   }
   return [...servers.values()];
 }
 
 // setHosts includes one live, scope-aware root. Never consult ctx.tools from
 // a lookup: that would recurse and could bypass the caller's restrictions.
-function hostView(project) {
+function hostView(project, createResolver) {
   let root;
   return {
     include(source) {
@@ -112,7 +128,12 @@ function hostView(project) {
     },
     register() { throw new Error('Read-only tool view'); },
     get(name, scope) { return project(root?.get(name, scope)); },
-    getAll(scope) { return root?.getAll(scope).map(project) ?? []; },
+    getAll(scope) {
+      const tools = root?.getAll(scope);
+      if (!tools?.length) return [];
+      const resolve = createResolver();
+      return tools.map(tool => project(tool, resolve));
+    },
   };
 }
 
@@ -142,12 +163,15 @@ export function installPolicy(ctx, initialRules) {
     finally { retiring.delete(fiber); }
   });
 
+  const createResolver = () => namespaceResolver(ctx, retiring);
+
   // ToolStep checks object identity between declaration and dispatch. Keep
   // the same view until the registration or its effective description changes.
-  function project(tool) {
+  function project(tool, resolve) {
     if (!tool || tool.guidance?.section?.startsWith('mcp:')) return tool;
     const rule = active.descriptions.get(tool.name);
-    if (!rule || rule.description === tool.description || namespace(ctx, retiring, tool.name) !== rule.server) return tool;
+    if (!rule || rule.description === tool.description) return tool;
+    if ((resolve ?? createResolver())(tool.name) !== rule.server) return tool;
     const { description } = rule;
     let view = cache.get(tool);
     if (view?.description !== description) {
@@ -161,7 +185,10 @@ export function installPolicy(ctx, initialRules) {
     const { instructions, catalogs, descriptions } = active;
     const out = await next();
     const probe = probes.get(context);
-    if (probe) probe.sections = out.sections;
+    if (probe) {
+      probe.sections = out.sections;
+      return out;
+    }
     const sections = out.sections.map(section => {
       if (section.retire) return section;
       const server = catalogs.get(section.name);
@@ -181,7 +208,7 @@ export function installPolicy(ctx, initialRules) {
     let listen;
     try {
       if (rules.length && !unsubscribe) listen = ctx.on('system-prompt/assemble', filter);
-      if (next.descriptions.size && !unsetHosts) unsetHosts = ctx.tools.setHosts(hostView(project));
+      if (next.descriptions.size && !unsetHosts) unsetHosts = ctx.tools.setHosts(hostView(project, createResolver));
     } catch (error) {
       active = previous;
       listen?.();
@@ -209,11 +236,12 @@ export function installPolicy(ctx, initialRules) {
     try {
       // Resolve ownership before yielding: a server can reconnect while
       // the prompt providers run. Never pair an old tool with a new owner.
+      const resolve = createResolver();
       const tools = [];
       for (const entry of ctx.tools.getAll()) {
         if (!entry.name.startsWith('mcp__') || entry.guidance?.section?.startsWith('mcp:')) continue;
         const tool = cache.get(entry.origin) === entry ? entry.origin : entry;
-        const server = namespace(ctx, retiring, tool.name);
+        const server = resolve(tool.name);
         if (server) tools.push({ tool, server });
       }
       const assembly = await ctx.systemPrompt.assemble(context);

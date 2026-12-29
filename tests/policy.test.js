@@ -401,3 +401,103 @@ for (const mode of ['eager', 'on-demand']) {
     assert.equal(ctx.tools.get('mcp__demo__raw__read', agent).description, 'RIGHT');
   });
 }
+
+test('batch lookups and snapshots scan Cordis once across many servers and preserve ambiguity', async t => {
+  const { owner, ctx, agent } = await harness(t);
+  const stubMcp = { name: 'mcp-client', apply() {} };
+  const registerTool = (name, description) => owner.tools.register({
+    name, description, parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
+    execute: async () => '',
+  });
+  const registerSection = server => owner.systemPrompt.section({
+    name: `mcp:${server}`, order: owner.systemPrompt.getSectionOrder('MCP_SERVERS'),
+    interpolate: false, text: `### MCP server: ${server}\n\n${server} inst`,
+  });
+
+  const rules = [];
+  for (let s = 0; s < 20; s++) {
+    const server = `team__s${s}`;
+    await ctx.plugin(stubMcp, { serverName: server });
+    registerSection(server);
+    const tools = [];
+    for (let i = 0; i < 5; i++) {
+      const raw = `tool__${i}`;
+      registerTool(`mcp__${server}__${raw}`, `${server}/${raw} original`);
+      tools.push({ name: raw, description: `${server}/${raw} override` });
+    }
+    rules.push({ server, tools });
+  }
+  await ctx.plugin(stubMcp, { serverName: 'overlap' });
+  await ctx.plugin(stubMcp, { serverName: 'overlap__sub' });
+  registerSection('overlap');
+  registerSection('overlap__sub');
+  registerTool('mcp__overlap__sub__ambig', 'overlap/sub__ambig original');
+  rules.push({ server: 'overlap__sub', tools: [{ name: 'ambig', description: 'SHOULD NOT APPLY' }] });
+
+  const policy = installPolicy(owner, rules);
+
+  let registryScans = 0;
+  const originalValues = ctx.registry.values.bind(ctx.registry);
+  ctx.registry.values = () => {
+    registryScans++;
+    return originalValues();
+  };
+
+  const listed = ctx.tools.getAll(agent);
+  assert.equal(registryScans, 1, `expected 1 Cordis registry scan per getAll, got ${registryScans}`);
+  assert.equal(listed.find(tool => tool.name === 'mcp__team__s0__tool__0').description, 'team__s0/tool__0 override');
+  assert.equal(listed.find(tool => tool.name === 'mcp__team__s19__tool__4').description, 'team__s19/tool__4 override');
+  assert.equal(listed.find(tool => tool.name === 'mcp__overlap__sub__ambig').description, 'overlap/sub__ambig original');
+
+  registryScans = 0;
+  const rows = await policy.snapshot();
+  assert.ok(registryScans <= 3, `expected at most 3 Cordis registry scans per snapshot, got ${registryScans}`);
+  const row0 = rows.find(row => row.server === 'team__s0');
+  assert.equal(row0.tools.length, 5);
+  assert.equal(row0.tools.find(tool => tool.name === 'tool__0').description, 'team__s0/tool__0 original');
+  assert.ok(!rows.some(row => row.tools.some(tool => tool.description === 'overlap/sub__ambig original')));
+});
+
+test('on-demand catalog lookup handles direct, hashed, opaque and unmatched entries accurately', async t => {
+  const { owner, ctx, assemble } = await harness(t);
+  const server = 'docs';
+  const longRaw = 'very_long_'.repeat(8);
+  // Register an on-demand catalog section to exercise direct, hashed, opaque and unmatched entries.
+  const crypto = await import('node:crypto');
+  const opaqueHash = crypto.hash('sha256', `${server}\0opaque.tool`).slice(0, 12);
+  const opaqueIdSuffix = `opaque_tool_${opaqueHash}`;
+  const dottedHash = crypto.hash('sha256', `${server}\0notes.find`).slice(0, 12);
+  const dottedLiteralSuffix = `notes_find_${dottedHash}`;
+  owner.systemPrompt.section({
+    name: `mcp:${server}:tools`, order: owner.systemPrompt.getSectionOrder('MCP_SERVERS'),
+    interpolate: false,
+    text: [
+      `### On-demand tools from MCP server ${server}`,
+      `- read: original read`,
+      `- notes.find: original notes.find`,
+      `- ${dottedLiteralSuffix}: original literal suffix`,
+      `- opaque.tool: original opaque.tool`,
+      `- ${longRaw}: original long`,
+      `- other.dotted: original other.dotted`,
+      `- ${'unmatched_'.repeat(8)}: original unmatched long`,
+    ].join('\n'),
+  });
+  installPolicy(owner, [
+    { server, tools: [
+      { name: 'read', description: 'clean override' },
+      { name: 'notes.find', description: 'dotted override' },
+      { name: opaqueIdSuffix, description: 'opaque override' },
+      { name: longRaw, description: '' },
+    ] },
+    { server: 'other', tools: [{ name: 'other.dotted', description: 'wrong server' }] },
+  ]);
+  const section = (await assemble()).sections.find(item => item.name === `mcp:${server}:tools`);
+  assert.match(section.text, /^- read: clean override$/m);
+  assert.match(section.text, /^- notes\.find: dotted override$/m);
+  assert.match(section.text, new RegExp(`^- ${dottedLiteralSuffix}: dotted override$`, 'm'));
+  assert.match(section.text, /^- opaque\.tool: opaque override$/m);
+  assert.match(section.text, new RegExp(`^- ${longRaw}$`, 'm'));
+  assert.match(section.text, /^- other\.dotted: original other\.dotted$/m);
+  assert.match(section.text, new RegExp(`^- ${'unmatched_'.repeat(8)}: original unmatched long$`, 'm'));
+});

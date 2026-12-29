@@ -6,15 +6,15 @@
 
 ![MCP 指令管理，示例服务器](https://raw.githubusercontent.com/WUZICANGJIE/dsh-mcp-policy/main/docs/images/overview.png)
 
-## 安装
+## 安装（DSH Web 0.4）
 
-适用于 DSH Web 0.4.0-rc.1 的 Native 工具模式。以 DSH 所有者身份运行：
+请使用 Native 工具模式，以 DSH 所有者身份运行：
 
 ```sh
 dsh plugin --profile web add dsh-mcp-policy --ignore-scripts
 ```
 
-重启 DSH，刷新网页。打开 **插件 → MCP 指令管理**。
+刷新 DSH 网页。打开 **插件 → MCP 指令管理**。
 
 ## 使用
 
