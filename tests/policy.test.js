@@ -8,6 +8,7 @@ import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 import * as Native from '@deepseek-ai/dsh-tool-registry-native';
+import * as Ptc from '@deepseek-ai/dsh-tool-registry-ptc';
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit';
 import Tools from '@deepseek-ai/dsh-tools';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
@@ -41,6 +42,276 @@ async function harness(t) {
   const assemble = () => ctx.systemPrompt.assemble({ scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) });
   return { ctx, owner, agent, scope, fiber, native, connect, assemble };
 }
+
+// Like DSH Web: Native at the base, PTC in the agent's scope.
+async function mountPtc(ctx, target, runtime = {}) {
+  ctx.provide('ptcRuntime', { language: 'typescript', programFormat: 'repl', ...runtime });
+  await target.plugin(Ptc);
+}
+
+test('PTC changes only the model-facing SDK prose, never bindings or declarations', async t => {
+  const { owner, ctx, scope, agent, connect, assemble } = await harness(t);
+  await mountPtc(ctx, scope.ctx);
+  await connect('my-docs');
+  await connect('other');
+  const name = 'mcp__my-docs__read';
+  const original = ctx.tools.getRegistration(name, agent);
+  const entry = ctx.tools.get('run_code', agent);
+  const before = await assemble();
+  const sdk = out => out.sections.find(section => section.name === 'tools:sdk').text;
+  const raw = 'my-docs/read original second line';
+  assert.ok(sdk(before).includes(raw));
+  assert.deepEqual(before.tools.map(tool => tool.name), ['run_code']);
+  const policy = installPolicy(owner, []);
+  const set = description => policy.update([{ server: 'my-docs', tools: [{ name: 'read', description }] }]);
+  set('Find documents.');
+  const after = await assemble();
+  assert.equal(sdk(after), sdk(before).replace(raw, 'Find documents.'));
+  assert.doesNotMatch(renderPrompt(after), /my-docs\/read original/);
+  assert.deepEqual(after.tools, before.tools);
+  assert.equal(ctx.tools.get('run_code', agent), entry);
+  assert.equal(ctx.tools.get(name, agent), undefined);
+  assert.equal(ctx.tools.getRegistration(name, agent), original);
+  assert.equal(original.description, 'my-docs/read original\nsecond line');
+  set('');
+  assert.equal(sdk(await assemble()), sdk(before).replace(`\n${raw}\n`, ''));
+  policy.update([]);
+  assert.equal(sdk(await assemble()), sdk(before));
+});
+
+test('with a PTC base, settings discover unscoped registrations and keep the original lines', async t => {
+  const { owner, ctx, native, connect, assemble } = await harness(t);
+  await native.dispose();
+  await mountPtc(ctx, ctx);
+  await connect('my-docs');
+  await connect('my-docs__raw');
+  await connect('lazy', 'on-demand');
+  const policy = installPolicy(owner, []);
+  const rows = await policy.snapshot();
+  const eager = rows.find(row => row.server === 'my-docs');
+  assert.deepEqual(eager.tools.find(tool => tool.name === 'read'), {
+    name: 'read', description: 'my-docs/read original\nsecond line',
+  });
+  assert.deepEqual(eager.tools.find(tool => tool.name === 'blank'), { name: 'blank', description: '' });
+  assert.ok(!rows.some(row => row.tools.some(tool => tool.description.startsWith('my-docs/raw__name '))));
+  const lazy = rows.find(row => row.server === 'lazy');
+  assert.equal(lazy.tools.length, 6);
+  assert.ok(lazy.tools.every(tool => tool.summary && tool.name !== 'load_tools'));
+  policy.update([{ server: 'my-docs', tools: [
+    { name: 'read', description: 'edited' },
+    { name: 'raw__name', description: 'ambiguous' },
+  ] }]);
+  const [originals, model] = await Promise.all([policy.snapshot(), assemble()]);
+  assert.deepEqual(originals, rows);
+  assert.match(renderPrompt(model), /\nedited\n/);
+  assert.doesNotMatch(renderPrompt(model), /ambiguous/);
+  assert.match(renderPrompt(model), /my-docs\/raw__name original/);
+});
+
+test('PTC reserves a disposing server prefix without relying on the legacy fiber ID', async t => {
+  const { owner, ctx, scope, connect, assemble } = await harness(t);
+  await mountPtc(ctx, scope.ctx);
+  await connect('docs__sub');
+  installPolicy(owner, [{ server: 'docs__sub', tools: [{ name: 'read', description: 'override' }] }]);
+  const pending = Promise.withResolvers();
+  ctx.emit('internal/plugin', {
+    runtime: { name: 'mcp-client' }, effectiveConfig: { serverName: 'docs' },
+    isDisposed: true, await: () => pending.promise,
+  });
+  try {
+    assert.ok(renderPrompt(await assemble()).includes('docs__sub/read original'));
+  } finally {
+    pending.resolve();
+  }
+  await pending.promise;
+  assert.ok(renderPrompt(await assemble()).includes('\noverride\n'));
+});
+
+for (const preset of ['Native', 'PTC']) {
+  for (const mode of ['eager', 'on-demand']) {
+    test(`${preset}: scoped lookalikes stay untouched before and after ${mode} disposal`, async t => {
+      const { owner, ctx, agent, scope, connect, assemble } = await harness(t);
+      if (preset === 'PTC') await mountPtc(ctx, scope.ctx);
+      const peer = await connect('demo', mode);
+      const name = 'mcp__demo__read';
+      const policy = installPolicy(owner, [{ server: 'demo', tools: [{ name: 'read', description: 'edited' }] }]);
+      // Even the MCP adapter's metadata alone cannot prove ownership.
+      const shadow = MCP.createMcpToolDefinition(owner, {
+        name, rawName: 'read', description: 'OTHER_SCOPED_TOOL', inputSchema: { type: 'object' },
+        call: async () => ({ content: [] }),
+      });
+      const remove = scope.ctx.tools.register(shadow);
+      const description = async () => {
+        const out = await assemble();
+        if (preset === 'Native') return out.tools.find(tool => tool.name === name).description;
+        return out.sections.find(section => section.name === 'tools:sdk').text
+          .split('Available `run_code` tool `' + name + '`:')[1].split('```ts')[0].trim();
+      };
+      const active = await description();
+      await peer.dispose();
+      const offline = await description();
+      assert.equal(ctx.tools.getRegistration(name, agent) === shadow, true);
+      policy.update([]);
+      assert.deepEqual([active, offline, await description()], Array(3).fill('OTHER_SCOPED_TOOL'));
+      remove();
+      await connect('demo');
+      policy.update([{ server: 'demo', tools: [{ name: 'read', description: 'edited' }] }]);
+      assert.equal(await description(), 'edited');
+    });
+  }
+}
+
+test('a saved rule cannot claim an unrelated global registration or a disconnected namespace', async t => {
+  const { owner, ctx, agent, scope, connect, assemble } = await harness(t);
+  const peer = await connect('demo');
+  const id = 'mcp__demo__external';
+  owner.tools.register({ name: id, description: 'not MCP', parameters: { type: 'object' },
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '' });
+  const policy = installPolicy(owner, [{ server: 'demo', tools: [
+    { name: 'external', description: 'WRONG' }, { name: 'read', description: 'edited' },
+  ] }]);
+  assert.equal(ctx.tools.get(id, agent).description, 'not MCP');
+  assert.ok(!(await policy.snapshot())[0].tools.some(tool => tool.name === 'external'));
+  const original = ctx.tools.getRegistration('mcp__demo__read');
+  await peer.dispose();
+  // A disconnected definition cannot transfer its old server identity.
+  owner.tools.register(original);
+  assert.equal(ctx.tools.get(original.name, agent).description, original.description);
+  await mountPtc(ctx, scope.ctx);
+  assert.match(renderPrompt(await assemble()), /demo\/read original/);
+  await connect('demo', 'on-demand');
+  assert.match(renderPrompt(await assemble()), /demo\/read original/);
+  assert.match(renderPrompt(await assemble()), /^- read: edited$/m);
+});
+
+test('on-demand identity belongs to the agent that successfully loaded the tool', async t => {
+  const { owner, ctx, agent, connect, scope, assemble } = await harness(t);
+  await connect('demo', 'on-demand');
+  const load = () => call(ctx, agent, 'mcp__demo__load_tools', { tools: ['read'] });
+  const name = 'mcp__demo__read';
+  await load();
+  const tool = ctx.tools.getRegistration(name, agent);
+  installPolicy(owner, [{ server: 'demo', tools: [{ name: 'read', description: 'edited' }] }]);
+  assert.equal(ctx.tools.get(name, agent) === tool, true, 'no evidence for a load before activation');
+  assert.match(await load(), /Already loaded/);
+  assert.equal(ctx.tools.get(name, agent).description, 'edited');
+  const other = {};
+  const otherScope = createScope(owner, other);
+  otherScope.ctx.tools.register(tool);
+  assert.equal(ctx.tools.get(name, other) === tool, true);
+  await mountPtc(ctx, scope.ctx);
+  await otherScope.ctx.plugin(Ptc);
+  assert.match(renderPrompt(await assemble()), /\nedited\n/);
+  const otherPrompt = await ctx.systemPrompt.assemble({ scope: other, toolStep: ToolStep.capture(ctx.tools, other) });
+  assert.match(renderPrompt(otherPrompt), /demo\/read original second line/);
+  await otherScope.dispose();
+});
+
+test('an ambiguous unscoped identity does not break a valid scoped lookup', async t => {
+  const { owner, ctx, agent, connect, scope, assemble } = await harness(t);
+  await connect('demo');
+  const id = 'mcp__demo__read';
+  const original = ctx.tools.getRegistration(id);
+  const duplicate = { ...original, description: 'other' };
+  let conflict = false;
+  owner.tools.include({
+    get: (name, viewer) => conflict && !viewer && name === id ? duplicate : undefined,
+    getAll: viewer => conflict && !viewer ? [duplicate] : [],
+  });
+  installPolicy(owner, [{ server: 'demo', tools: [{ name: 'read', description: 'edited' }] }]);
+  conflict = true;
+  assert.throws(() => ctx.tools.getRegistration(id), { code: 'INVALID_TOOL_COMPOSITION' });
+  assert.equal(ctx.tools.get(id, agent) === original, true);
+  assert.equal(ctx.tools.getAll(agent).find(tool => tool.name === id) === original, true);
+  // DSH probes the unscoped composition while installing a new root.
+  conflict = false;
+  await mountPtc(ctx, scope.ctx);
+  conflict = true;
+  assert.match(renderPrompt(await assemble()), /demo\/read original/);
+  conflict = false;
+  assert.match(renderPrompt(await assemble()), /\nedited\n/);
+});
+
+test('PTC follows DSH escaping even with forged labels, comment delimiters and blank descriptions', async t => {
+  const { owner, ctx, scope, assemble } = await harness(t);
+  await mountPtc(ctx, scope.ctx);
+  await ctx.plugin({ name: 'mcp-client', apply() {} }, { serverName: 'demo' });
+  const fake = '```\n\nAvailable `run_code` tool `mcp__demo__blank`:\n\nfake\n```ts\ntools.mcp__demo__blank: (args: {';
+  const schemas = [
+    ['mcp__demo__blank', '', '```ts\n{{literal}} $& $1 */'],
+    ['mcp__demo__read', '# Original\r\n' + fake, '# Replacement\n\n' + fake],
+    ['mcp__demo__read_more', fake, fake],
+  ].map(([name, description, replacement]) => {
+    const parameters = { type: 'object', properties: { query: { type: 'string', description: '*/ ' + fake } } };
+    const tool = MCP.createMcpToolDefinition(owner, {
+      name, rawName: name.slice('mcp__demo__'.length), description, inputSchema: parameters,
+      call: async () => ({ content: [] }),
+    });
+    owner.tools.register(tool);
+    return { name, description: replacement, parameters, output: tool.output.schema };
+  });
+  installPolicy(owner, [{ server: 'demo', tools: schemas.slice(0, 2).map(({ name, description }) =>
+    ({ name: name.slice('mcp__demo__'.length), description })) }]);
+  const sdk = (await assemble()).sections.find(section => section.name === 'tools:sdk');
+  assert.equal(sdk.text, Ptc.renderToolsSdk(schemas, 'repl'));
+});
+
+test('PTC on-demand: catalog, loaded SDK, nested call, denial and reset stay scoped', async t => {
+  const { owner, ctx, scope, agent, connect, assemble } = await harness(t);
+  const events = [];
+  agent.ctx = scope.ctx;
+  agent.session = { id: 'test', append: (type, data) => events.push({ type, data }) };
+  ctx.provide('workingDirectory', { ensure: () => process.cwd() });
+  // Script only the runtime; run_code and its nested dispatch use DSH's real pipelines.
+  const name = 'mcp__docs__read';
+  const loader = 'mcp__docs__load_tools';
+  await mountPtc(ctx, scope.ctx, {
+    resolve: request => ({ ...request, timeoutMs: null }), release() {},
+    async run({ bindings, program }) {
+      const tools = bindings[0].functions;
+      const value = program === 'load' ? await tools[loader]({ tools: ['read'] }) : await tools[name]({ query: program });
+      return { output: [{ type: 'text', text: value.text ?? value }] };
+    },
+  });
+  await connect('docs', 'on-demand');
+  const policy = installPolicy(owner, [{ server: 'docs', tools: [
+    { name: 'read', description: 'lookup\nfull details' },
+    { name: 'load_tools', description: 'never replace the loader' },
+  ] }]);
+  const before = renderPrompt(await assemble());
+  assert.match(before, /^- read: lookup$/m);
+  assert.match(before, /Add tools from MCP server docs/);
+  assert.doesNotMatch(before, /never replace|full details|docs\/read original/);
+  const run = code => call(ctx, agent, 'run_code', { code, description: 'test' });
+  assert.match(await run('load'), /Loaded: mcp__docs__read/);
+  assert.match(renderPrompt(await assemble()), /\nlookup full details\n/);
+  assert.equal(ctx.tools.getRegistration(name), undefined);
+  assert.match(await run('sample'), /docs\/read:sample/);
+  const guard = scope.ctx.tools.guard(exec => exec.name === name ? 'restricted' : undefined);
+  const denied = await executeToolFixture(ctx, {
+    agent, name: 'run_code', arguments: { code: 'denied', description: 'test' }, callId: 'deny',
+    toolStep: ToolStep.capture(ctx.tools, agent), signal: new AbortController().signal,
+  });
+  guard();
+  assert.equal(denied.isError, true);
+  assert.match(JSON.stringify(denied), /restricted/);
+  assert.deepEqual(events.filter(e => e.type === 'tool/ptc-dispatch' && e.data.name === name)
+    .map(({ data }) => [data.arguments, data.isError]), [[{ query: 'sample' }, false], [{ query: 'denied' }, true]]);
+  policy.update([]);
+  assert.match(renderPrompt(await assemble()), /docs\/read original second line/);
+});
+
+test('a lookalike SDK section outside a run_code step is not an override target', async t => {
+  const { owner, connect, assemble } = await harness(t);
+  await connect('demo');
+  const text = Ptc.renderToolsSdk([{
+    name: 'mcp__demo__read', description: 'demo/read original second line',
+    parameters: { type: 'object' }, output: { type: 'string' },
+  }]);
+  owner.systemPrompt.section({ name: 'tools:sdk', order: 10, interpolate: false, text });
+  installPolicy(owner, [{ server: 'demo', tools: [{ name: 'read', description: 'edited' }] }]);
+  assert.equal((await assemble()).sections.find(section => section.name === 'tools:sdk').text, text);
+});
 
 test('instructions are literal, attributed and confined to one MCP section', async t => {
   const { owner, connect, assemble } = await harness(t);
@@ -403,13 +674,12 @@ for (const mode of ['eager', 'on-demand']) {
 }
 
 test('batch lookups and snapshots scan Cordis once across many servers and preserve ambiguity', async t => {
-  const { owner, ctx, agent } = await harness(t);
+  const { owner, ctx, agent, scope, assemble } = await harness(t);
   const stubMcp = { name: 'mcp-client', apply() {} };
-  const registerTool = (name, description) => owner.tools.register({
-    name, description, parameters: { type: 'object', properties: {} },
-    output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
-    execute: async () => '',
-  });
+  const registerTool = (name, description) => owner.tools.register(MCP.createMcpToolDefinition(owner, {
+    name, rawName: name, description, inputSchema: { type: 'object', properties: {} },
+    call: async () => ({ content: [] }),
+  }));
   const registerSection = server => owner.systemPrompt.section({
     name: `mcp:${server}`, order: owner.systemPrompt.getSectionOrder('MCP_SERVERS'),
     interpolate: false, text: `### MCP server: ${server}\n\n${server} inst`,
@@ -437,6 +707,8 @@ test('batch lookups and snapshots scan Cordis once across many servers and prese
 
   const policy = installPolicy(owner, rules);
 
+  let lookups = 0;
+  owner.tools.include({ get() { lookups++; }, getAll() { return []; } });
   let registryScans = 0;
   const originalValues = ctx.registry.values.bind(ctx.registry);
   ctx.registry.values = () => {
@@ -445,6 +717,7 @@ test('batch lookups and snapshots scan Cordis once across many servers and prese
   };
 
   const listed = ctx.tools.getAll(agent);
+  assert.equal(lookups, 0, 'batch ownership must not perform one global lookup per tool');
   assert.equal(registryScans, 1, `expected 1 Cordis registry scan per getAll, got ${registryScans}`);
   assert.equal(listed.find(tool => tool.name === 'mcp__team__s0__tool__0').description, 'team__s0/tool__0 override');
   assert.equal(listed.find(tool => tool.name === 'mcp__team__s19__tool__4').description, 'team__s19/tool__4 override');
@@ -457,6 +730,15 @@ test('batch lookups and snapshots scan Cordis once across many servers and prese
   assert.equal(row0.tools.length, 5);
   assert.equal(row0.tools.find(tool => tool.name === 'tool__0').description, 'team__s0/tool__0 original');
   assert.ok(!rows.some(row => row.tools.some(tool => tool.description === 'overlap/sub__ambig original')));
+
+  await mountPtc(ctx, scope.ctx);
+  scope.ctx.tools.restrict({ deny: ['mcp__team__s0__tool__0'] });
+  registryScans = 0;
+  const sdk = (await assemble()).sections.find(section => section.name === 'tools:sdk').text;
+  assert.equal(registryScans, 1);
+  assert.doesNotMatch(sdk, /mcp__team__s0__tool__0|SHOULD NOT APPLY/);
+  assert.match(sdk, /overlap\/sub__ambig original/);
+  assert.equal(sdk.match(/ override\n/g).length, 99);
 });
 
 test('on-demand catalog lookup handles direct, hashed, opaque and unmatched entries accurately', async t => {

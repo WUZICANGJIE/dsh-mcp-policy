@@ -6,9 +6,9 @@ Choose which MCP server instructions and tool descriptions the model sees in [De
 
 ![MCP Policy with example servers](images/overview.png)
 
-## Install (DSH Web 0.4)
+## Install
 
-Use Native tool mode. As the DSH owner, run:
+Requires DSH Web 0.4.1-alpha.1 or later. Both PTC (the default) and Native work without switching modes. As the DSH owner, run:
 
 ```sh
 dsh plugin --profile web add dsh-mcp-policy --ignore-scripts
@@ -22,5 +22,7 @@ If a connector tells the model to use it first, hide its server instructions. Ch
 
 - Hiding text does not disable a tool or block charges. Parameter descriptions, tool results and other plugins’ prompts are outside the scope of this plugin. Previous chats may still contain the original text.
 - Rules apply across the DSH profile. The plugin stores your overrides in `mcp-policy.json` in the profile directory, not the original server text or credentials. Keep secrets out of custom text.
-- Tool description overrides need the execution host registry. They cannot share that slot with another plugin such as Execution Host. PTC mode has not been verified.
+- In PTC mode, DSH displays each tool description on one line in the `run_code` SDK. The on-demand catalog shows only a first-line summary.
+- If the plugin cannot verify which server owns a tool, it keeps the original description. If an on-demand tool was loaded before the plugin started or the server registered it again, load it in a new chat or call `load_tools` again.
+- Tool description overrides need the execution host registry. They cannot share that slot with another plugin such as Execution Host.
 - If a registered tool ID matches more than one MCP server namespace, the settings page omits that registration and its description stays unchanged. On-demand catalogs are still handled per server.

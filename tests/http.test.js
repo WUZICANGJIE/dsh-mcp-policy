@@ -6,12 +6,13 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Context} from '@deepseek-ai/cordis';
-import {MemorySessionDataService} from '@deepseek-ai/dsh-agent-loop-testkit';
+import {createUnpublishedSession,MemorySessionDataService} from '@deepseek-ai/dsh-agent-loop-testkit';
 import SessionProjection from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import Tools from '@deepseek-ai/dsh-tools';
 import {ToolStep} from '@deepseek-ai/dsh-tools/pipeline';
 import * as Native from '@deepseek-ai/dsh-tool-registry-native';
+import * as Ptc from '@deepseek-ai/dsh-tool-registry-ptc';
 import * as Mcp from '@deepseek-ai/dsh-mcp-client';
 import {executeToolFixture} from '@deepseek-ai/dsh-tool-testkit';
 import {createScope} from '@deepseek-ai/dsh-scope';
@@ -45,7 +46,7 @@ async function fixture(t) {
   return {url:`http://127.0.0.1:${server.address().port}/mcp`,calls};
 }
 
-test('owner RPC → active native prompt and tool call → reload → reset, without reconnecting MCP', {timeout:15000},async t=>{
+test('owner RPC → Native call and PTC system message → reload → reset, without reconnecting MCP', {timeout:15000},async t=>{
   const demo=await fixture(t), ctx=new Context(), agent={};
   const dir=mkdtempSync(join(tmpdir(),'mcp-policy-http-'));
   let scope;
@@ -60,7 +61,17 @@ test('owner RPC → active native prompt and tool call → reload → reset, wit
     failOnStartupError:true,reconnect:{enabled:false}}));
   const name='mcp__docs__lookup';
   const prompt=()=>ctx.systemPrompt.assemble({scope:agent,toolStep:ToolStep.capture(ctx.tools,agent)});
+  ctx.provide('ptcRuntime',{language:'typescript',programFormat:'scoped-repl'});
+  const ptcAgent={}, ptc=createScope(ctx,ptcAgent);
+  await ptc.ctx.plugin(Ptc);
+  const session=await createUnpublishedSession(ctx,{id:'policy-ptc'});
+  const systemText=async()=>{
+    const assembly=await ctx.systemPrompt.assemble({scope:ptcAgent,session,toolStep:ToolStep.capture(ctx.tools,ptcAgent)});
+    return assembly.systemUpdates(false).flatMap(({message})=>message.content.map(block=>block.text)).join('\n');
+  };
   const baseline=await prompt();
+  const baselineText=await systemText();
+  assert.match(baselineText,/ORIGINAL_DESCRIPTION/);
   assert.ok(JSON.stringify(baseline.sections).includes('ORIGINAL_INSTRUCTIONS'));
   const original=baseline.tools.find(t=>t.name===name);
   assert.equal(original.description,'ORIGINAL_DESCRIPTION');
@@ -86,6 +97,9 @@ test('owner RPC → active native prompt and tool call → reload → reset, wit
     const view=await prompt();
     assert.ok(!JSON.stringify(view).includes('ORIGINAL_'));
     assert.deepEqual(view.tools.find(t=>t.name===name),{...original,description:'Find a document.'});
+    const text=await systemText();
+    assert.match(text,/Find a document\./);
+    assert.doesNotMatch(text,/ORIGINAL_/);
     const step=ToolStep.capture(ctx.tools,agent);
     const r=await executeToolFixture(ctx,{agent,toolStep:step,signal:new AbortController().signal,
       name,arguments:{key:'sample'},callId:`read${reload}`});
@@ -98,4 +112,5 @@ test('owner RPC → active native prompt and tool call → reload → reset, wit
   assert.deepEqual((await rpc('save',{revision:saved.revision,rules:[]})).rules,[]);
   assert.deepEqual((await prompt()).tools,baseline.tools);
   assert.ok(JSON.stringify((await prompt()).sections).includes('ORIGINAL_INSTRUCTIONS'));
+  assert.equal(await systemText(),baselineText);
 });

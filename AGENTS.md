@@ -1,6 +1,6 @@
 # MCP Policy
 
-Target only the latest DSH Web release (currently 0.4) in Native mode. Edit `src/` and run `npm run build` to regenerate `dist/`.
+Target the latest DSH Web release in both default PTC and Native modes. Check the final model-facing SDK text as well as native tool declarations. Edit `src/` and run `npm run build` to regenerate `dist/`.
 
 - Keep original text by default. Apply overrides to the intended server and tool only. Preserve ambiguous registrations, schemas, results, permissions and tool calls. Test registered tools and on-demand catalogs separately.
 - Keep writes owner-only and profile-scoped. Never log credentials, prompt text or raw errors. Use local fixtures, not real accounts.
