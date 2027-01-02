@@ -6,14 +6,25 @@ window.__ModuleLoader__.load({
 const PACKAGE = 'dsh-mcp-policy';
 const SERVICE = 'mcpPolicy';
 
+const RULE_KEYS = ['server', 'instructions', 'tools'];
+const TOOL_KEYS = ['name', 'description'];
+const SAVE_KEYS = ['revision', 'rules'];
+const SERVER_NAME = /^[A-Za-z0-9_-]{1,32}$/;
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
+const NON_SPACE = /\S/;
+const REVISION = /^[a-f0-9]{64}$/;
+
 function check(ok) {
   if (!ok) throw new TypeError('Invalid MCP policy');
 }
 function shape(obj, keys) {
-  check(obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).every(k => keys.includes(k)));
+  check(obj && typeof obj === 'object' && !Array.isArray(obj));
+  for (const key in obj) {
+    if (Object.hasOwn(obj, key)) check(keys.includes(key));
+  }
 }
 function replacement(text) {
-  check(typeof text === 'string' && text.length <= 32768 && !text.includes('\0') && (text === '' || text.trim()));
+  check(typeof text === 'string' && text.length <= 32768 && !text.includes('\0') && (text === '' || NON_SPACE.test(text)));
   return text;
 }
 
@@ -23,21 +34,23 @@ function normalizeRules(rules) {
   const servers = new Set();
   const result = [];
   for (const item of rules) {
-    shape(item, ['server', 'instructions', 'tools']);
+    shape(item, RULE_KEYS);
     const {server, tools = []} = item;
-    check(typeof server === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(server) && !servers.has(server));
+    check(typeof server === 'string' && SERVER_NAME.test(server) && !servers.has(server));
     servers.add(server);
     const rule = {server};
     if (Object.hasOwn(item, 'instructions')) rule.instructions = replacement(item.instructions);
     check(Array.isArray(tools) && tools.length <= 4096);
-    const names = new Set();
-    if (tools.length) rule.tools = tools.map(tool => {
-      shape(tool, ['name', 'description']);
-      const {name} = tool;
-      check(typeof name === 'string' && name.trim() && name.length <= 512 && !/[\x00-\x1f\x7f]/.test(name) && !names.has(name));
-      names.add(name);
-      return {name, description: replacement(tool.description)};
-    });
+    if (tools.length) {
+      const names = new Set();
+      rule.tools = tools.map(tool => {
+        shape(tool, TOOL_KEYS);
+        const {name} = tool;
+        check(typeof name === 'string' && name.length <= 512 && NON_SPACE.test(name) && !CONTROL_CHAR.test(name) && !names.has(name));
+        names.add(name);
+        return {name, description: replacement(tool.description)};
+      });
+    }
     if (tools.length || Object.hasOwn(rule, 'instructions')) result.push(rule);
   }
   check(JSON.stringify(result).length <= 524288);
@@ -45,8 +58,8 @@ function normalizeRules(rules) {
 }
 
 function parseSave(input) {
-  shape(input, ['revision', 'rules']);
-  check(typeof input.revision === 'string' && /^[a-f0-9]{64}$/.test(input.revision));
+  shape(input, SAVE_KEYS);
+  check(typeof input.revision === 'string' && REVISION.test(input.revision));
   return {revision: input.revision, rules: normalizeRules(input.rules)};
 }
 
@@ -84,13 +97,19 @@ function createPlugin(React, css, labels, P) {
     return value === undefined ? 'original' : value === '' ? 'off' : 'custom';
   }
 
-  function validate(drafts) {
-    for (const [field, {mode, text}] of drafts) {
-      if (mode !== 'custom') continue;
-      if (text.length > 32768) return {field, message: 'tooLong'};
-      if (text.includes('\0')) return {field, message: 'nul'};
-      if (!text.trim()) return {field, message: 'blank'};
+  function inspectDrafts(drafts) {
+    let invalid, dirty = false;
+    for (const [field, draft] of drafts) {
+      if (!dirty && changed(field, draft)) dirty = true;
+      if (!invalid && draft.mode === 'custom') {
+        const {text} = draft;
+        if (text.length > 32768) invalid = {field, message: 'tooLong'};
+        else if (text.includes('\0')) invalid = {field, message: 'nul'};
+        else if (!/\S/.test(text)) invalid = {field, message: 'blank'};
+      }
+      if (dirty && invalid) break;
     }
+    return {invalid, dirty};
   }
 
   function policyRules(rows, drafts) {
@@ -210,8 +229,7 @@ function createPlugin(React, css, labels, P) {
     const request = React.useRef(null);
     const list = React.useRef(null);
     const rows = data?.rows ?? [];
-    const invalid = validate(drafts);
-    const dirty = Array.from(drafts).some(([field, draft]) => changed(field, draft));
+    const {invalid, dirty} = React.useMemo(() => inspectDrafts(drafts), [drafts]);
     const stale = error === 'stale';
     const canSave = dirty && !invalid && !stale;
 
@@ -286,12 +304,16 @@ function createPlugin(React, css, labels, P) {
       const matches = [];
       for (const row of rows) {
         const all = row.server.toLowerCase().includes(term);
+        if (all && !rulesOnly) {
+          matches.push(row);
+          continue;
+        }
         const fields = row.fields.filter(field => (!rulesOnly || field.value !== undefined || changed(field, drafts.get(field))) &&
           (all || field.name?.toLowerCase().includes(term)));
         if (fields.length) matches.push({...row, fields});
       }
       return matches;
-    }, [rows, term, rulesOnly, drafts]);
+    }, [rows, term, rulesOnly, rulesOnly ? drafts : null]);
     const openServer = filtering ? (filteredServer === undefined ? visible[0]?.server : filteredServer) : expanded;
 
     function filter(value, only) {
@@ -312,8 +334,8 @@ function createPlugin(React, css, labels, P) {
     function renderServer({server, fields, offline}) {
       const open = openServer === server;
       const count = fields.length - (fields[0].name === null ? 1 : 0);
-      const edited = fields.some(field => changed(field, drafts.get(field)));
-      const configured = fields.some(field => field.value !== undefined);
+      const edited = drafts.size > 0 && fields.some(field => changed(field, drafts.get(field)));
+      const configured = !edited && fields.some(field => field.value !== undefined);
       const details = [
         offline && L.offline,
         edited ? L.dirty : configured && L.configured,

@@ -644,6 +644,25 @@ test('settings omit ambiguous eager tools rather than guessing the longest serve
   assert.ok(!rows.some(row => row.tools.some(tool => tool.description.startsWith('demo/raw__name '))));
 });
 
+test('Native snapshot leaves toolStep unset so prompt providers touching toolStep.agent do not throw', async t => {
+  const { owner, connect } = await harness(t);
+  await connect('demo');
+  let sawToolStep = false;
+  owner.systemPrompt.section({
+    name: 'test:step-provider',
+    order: owner.systemPrompt.getSectionOrder('MCP_SERVERS') + 1,
+    interpolate: false,
+    text: ({ toolStep }) => {
+      if (toolStep) sawToolStep = true;
+      return toolStep?.agent.session.id ?? '';
+    },
+  });
+  const policy = installPolicy(owner, [{ server: 'demo', tools: [{ name: 'read', description: 'edited' }] }]);
+  const rows = await policy.snapshot();
+  assert.equal(sawToolStep, false);
+  assert.ok(rows.find(row => row.server === 'demo').tools.some(tool => tool.name === 'read'));
+});
+
 for (const mode of ['eager', 'on-demand']) {
   test(`a departing ${mode} registration cannot migrate to another namespace`, async t => {
     const { owner, ctx, agent, connect, assemble } = await harness(t);

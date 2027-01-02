@@ -2,6 +2,7 @@ import {openStore} from './store.js';
 import {PACKAGE, SERVICE, descriptors} from './contract.js';
 
 const isOwner = ctx => ctx.invocation?.peer?.principal?.kind === 'owner';
+const KNOWN_ERRORS = new Set(['stale', 'conflict', 'invalid']);
 
 // Project a bounded set of known fields. In particular, never serialize a manager
 // record: it may carry a sign-in URL, transport details or a provider error.
@@ -35,6 +36,7 @@ export function mountService(ctx, install) {
   ctx.effect(() => () => lifetime.abort());
   async function access(caller, signal, input) {
     if (!isOwner(caller)) return {error:'denied'};
+    if (lifetime.signal.aborted || signal?.aborted) return {error:'failed'};
     try {
       const servers = await catalog(ctx, engine);
       if (lifetime.signal.aborted || signal?.aborted) return {error:'failed'};
@@ -54,7 +56,7 @@ export function mountService(ctx, install) {
       }
       return {...saved, servers, conflict};
     } catch (error) {
-      return {error:['stale','conflict','invalid'].includes(error?.message) ? error.message : 'failed'};
+      return {error:KNOWN_ERRORS.has(error?.message) ? error.message : 'failed'};
     }
   }
   const service = {

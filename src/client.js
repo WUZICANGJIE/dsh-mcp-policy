@@ -24,13 +24,19 @@ function createPlugin(React, css, labels, P) {
     return value === undefined ? 'original' : value === '' ? 'off' : 'custom';
   }
 
-  function validate(drafts) {
-    for (const [field, {mode, text}] of drafts) {
-      if (mode !== 'custom') continue;
-      if (text.length > 32768) return {field, message: 'tooLong'};
-      if (text.includes('\0')) return {field, message: 'nul'};
-      if (!text.trim()) return {field, message: 'blank'};
+  function inspectDrafts(drafts) {
+    let invalid, dirty = false;
+    for (const [field, draft] of drafts) {
+      if (!dirty && changed(field, draft)) dirty = true;
+      if (!invalid && draft.mode === 'custom') {
+        const {text} = draft;
+        if (text.length > 32768) invalid = {field, message: 'tooLong'};
+        else if (text.includes('\0')) invalid = {field, message: 'nul'};
+        else if (!/\S/.test(text)) invalid = {field, message: 'blank'};
+      }
+      if (dirty && invalid) break;
     }
+    return {invalid, dirty};
   }
 
   function policyRules(rows, drafts) {
@@ -150,8 +156,7 @@ function createPlugin(React, css, labels, P) {
     const request = React.useRef(null);
     const list = React.useRef(null);
     const rows = data?.rows ?? [];
-    const invalid = validate(drafts);
-    const dirty = Array.from(drafts).some(([field, draft]) => changed(field, draft));
+    const {invalid, dirty} = React.useMemo(() => inspectDrafts(drafts), [drafts]);
     const stale = error === 'stale';
     const canSave = dirty && !invalid && !stale;
 
@@ -226,12 +231,16 @@ function createPlugin(React, css, labels, P) {
       const matches = [];
       for (const row of rows) {
         const all = row.server.toLowerCase().includes(term);
+        if (all && !rulesOnly) {
+          matches.push(row);
+          continue;
+        }
         const fields = row.fields.filter(field => (!rulesOnly || field.value !== undefined || changed(field, drafts.get(field))) &&
           (all || field.name?.toLowerCase().includes(term)));
         if (fields.length) matches.push({...row, fields});
       }
       return matches;
-    }, [rows, term, rulesOnly, drafts]);
+    }, [rows, term, rulesOnly, rulesOnly ? drafts : null]);
     const openServer = filtering ? (filteredServer === undefined ? visible[0]?.server : filteredServer) : expanded;
 
     function filter(value, only) {
@@ -252,8 +261,8 @@ function createPlugin(React, css, labels, P) {
     function renderServer({server, fields, offline}) {
       const open = openServer === server;
       const count = fields.length - (fields[0].name === null ? 1 : 0);
-      const edited = fields.some(field => changed(field, drafts.get(field)));
-      const configured = fields.some(field => field.value !== undefined);
+      const edited = drafts.size > 0 && fields.some(field => changed(field, drafts.get(field)));
+      const configured = !edited && fields.some(field => field.value !== undefined);
       const details = [
         offline && L.offline,
         edited ? L.dirty : configured && L.configured,

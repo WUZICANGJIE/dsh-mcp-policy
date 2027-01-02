@@ -26,12 +26,15 @@ function setup(t) {
   mountService(host,(_ctx, initial)=>{
     state.rules=initial;
     return {
-      snapshot:async()=>{state.calls++;return [{server:'docs',instructions:'SOURCE',tools:[{name:'get',description:'RAW'}]}];},
+      snapshot:async()=>{
+        state.calls++;
+        if (state.onSnapshot) await state.onSnapshot();
+        return [{server:'docs',instructions:'SOURCE',tools:[{name:'get',description:'RAW'}]}];
+      },
       update(rules){ if(state.conflict) throw new Error('conflict'); state.rules=rules; },
     };
   });
-  function invoke(method,input,kind='owner') {
-    const signal=new AbortController().signal;
+  function invoke(method,input,kind='owner',signal=new AbortController().signal) {
     return host.typertGateway.invoke({namespace:SERVICE,method,args:input?{input}:{},signal,peer:{principal:{kind},signal}});
   }
   return {state,invoke,file:join(dir,'mcp-policy.json')};
@@ -80,4 +83,30 @@ test('refresh adopts the latest profile revision, without clobbering an external
   writeFileSync(file,'NOT-PUBLIC');
   assert.deepEqual(await invoke('read'),{error:'invalid'});
   assert.deepEqual(state.rules,rules);
+});
+
+test('refresh reconciles external edits only after successful assembly and cancellation checks',async t=>{
+  const {state,invoke,file}=setup(t);
+  const baseline=await invoke('read');
+  assert.deepEqual(state.rules,[]);
+
+  // (a1) A failing snapshot must not activate an external edit.
+  writeFileSync(file,JSON.stringify({version:1,rules}));
+  state.onSnapshot=async()=>{throw new Error('snapshot boom');};
+  assert.deepEqual(await invoke('read'),{error:'failed'});
+  assert.deepEqual(state.rules,[]);
+
+  // (a2) An aborted refresh must not activate an external edit.
+  const controller=new AbortController();
+  state.onSnapshot=async()=>{controller.abort();};
+  assert.deepEqual(await invoke('read',null,'owner',controller.signal),{error:'failed'});
+  assert.deepEqual(state.rules,[]);
+
+  // (b) An external edit written during assembly must be observed by that refresh.
+  const midEdit=[{server:'docs',instructions:'written during assembly'}];
+  state.onSnapshot=async()=>{writeFileSync(file,JSON.stringify({version:1,rules:midEdit}));};
+  const refreshed=await invoke('read');
+  assert.notEqual(refreshed.revision,baseline.revision);
+  assert.deepEqual(refreshed.rules,midEdit);
+  assert.deepEqual(state.rules,midEdit);
 });
